@@ -50,6 +50,10 @@ jobs:
       - run: deno run test/smoke.mjs
       - run: bun test/smoke.mjs
       - run: npx --yes workerd@1.20261225.1 test test/workerd.capnp
+      - name: Examples
+        run: |
+          npx tsc -p examples/tsconfig.json
+          node examples/node.mjs || test $? -eq 2
 
   package:
     runs-on: ubuntu-latest

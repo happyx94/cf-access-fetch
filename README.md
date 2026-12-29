@@ -118,6 +118,18 @@ Runtime options you pass, like undici's `dispatcher` or the Workers `cf` object,
 - `Token`, `MemoryStore`, `Access` and `AccessError` all print with secrets masked. `redactHeaders` and `redactUrl` are there for your own logging.
 - Token claims are read without checking the signature. They are only used to know when to stop sending a token. Servers should verify the `Cf-Access-Jwt-Assertion` header properly instead.
 
+## Examples
+
+- [`examples/worker.ts`](examples/worker.ts): a Cloudflare Worker that calls an app behind Access with a service token kept in Worker secrets.
+- [`examples/node.mjs`](examples/node.mjs): a Node script that signs in through `cloudflared` the first time.
+
+CI type-checks the Worker example against the built package.
+
+## Other languages
+
+- Go (`net/http`): [go-cf-access](https://github.com/happyx94/go-cf-access)
+- Kotlin, JVM and Android (OkHttp): [okhttp-cf-access](https://github.com/happyx94/okhttp-cf-access)
+
 ## License
 
 Apache-2.0

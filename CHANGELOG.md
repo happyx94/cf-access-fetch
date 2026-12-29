@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Examples: a Cloudflare Worker using a service token from Worker secrets, and a Node script that
+  signs in through `cloudflared`. CI type-checks the Worker example. No change to the package.
+
 ## 0.1.0
 
 First release. TypeScript counterpart of the Go package github.com/happyx94/go-cf-access v0.1.0.
