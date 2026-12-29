@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
+- A response reached through one or more redirects now has `redirected` set to `true`, like fetch.
+  It was `false` because the inner fetch only saw the last hop. Clones keep it.
+- `maxRedirects` is now exact after a sign-in. A request that signed in and retried could follow
+  one redirect more than the limit.
 - Examples: a Cloudflare Worker using a service token from Worker secrets, and a Node script that
-  signs in through `cloudflared`. CI type-checks the Worker example. No change to the package.
+  signs in through `cloudflared`. CI type-checks the Worker example.
 
 ## 0.1.0
 

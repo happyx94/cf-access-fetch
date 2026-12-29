@@ -1,6 +1,6 @@
 {
   "name": "cf-access-fetch",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "fetch for apps behind Cloudflare Access: service tokens only to hosts you list, no credentials on cross-host redirects, sign-in token reuse, typed errors instead of login pages. Zero dependencies.",
   "keywords": [
     "cloudflare",

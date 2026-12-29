@@ -280,15 +280,14 @@ export class Access {
           throw new AccessError(err.challenge, loginErr);
         }
         loggedIn = true;
-        hops--;
         const again = await this.#send(state, take(), extra, doFetch, req.signal, true);
         if (again.error) throw again.error;
         result.response = again.response;
       }
       const res = result.response!;
-      if (!REDIRECT_CODES.has(res.status) || mode === 'manual') return res;
+      if (!REDIRECT_CODES.has(res.status) || mode === 'manual') return hops > 0 ? markRedirected(res) : res;
       const loc = res.headers.get('location');
-      if (loc === null) return res;
+      if (loc === null) return hops > 0 ? markRedirected(res) : res;
       if (mode === 'error') {
         await discard(res);
         throw new TypeError('cf-access-fetch: redirect not allowed (redirect: "error")');
@@ -565,6 +564,21 @@ function nextHop(h: Hop, status: number, next: URL): Hop {
   }
   const downgraded = h.downgraded || (h.url.protocol === 'https:' && next.protocol === 'http:');
   return { url: next, method, headers, withBody, downgraded };
+}
+
+// fetch sets redirected on a response it reached through a redirect. The
+// inner fetch only ever saw the last hop, so set it here to match.
+function markRedirected(res: Response): Response {
+  if (!res.redirected) {
+    try {
+      Object.defineProperty(res, 'redirected', { value: true, configurable: true });
+      const clone = res.clone;
+      Object.defineProperty(res, 'clone', { value: () => markRedirected(clone.call(res)), configurable: true });
+    } catch {
+      // A runtime that won't let us mark it still returns the right response.
+    }
+  }
+  return res;
 }
 
 function hostOverridden(h: Headers, url: URL): boolean {

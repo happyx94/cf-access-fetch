@@ -118,6 +118,58 @@ test('307 keeps method and body', async () => {
   assert.equal(f.calls[1].body, '\x01\x02\x03');
 });
 
+test('responses reached through a redirect say redirected, like fetch', async () => {
+  const f = fakeFetch((c) => (c.url.endsWith('/old') ? redirect('/new', 301) : ok('here')));
+  const a = createAccess({ hosts: ['app.example.com'], serviceToken: ST, fetch: f });
+  const moved = await a.fetch('https://app.example.com/old');
+  const copy = moved.clone();
+  assert.equal(copy.redirected, true);
+  assert.equal(await copy.text(), 'here');
+  assert.equal(await moved.text(), 'here');
+  assert.equal(moved.redirected, true);
+  assert.deepEqual(Object.keys(moved), []);
+  const direct = await a.fetch('https://app.example.com/new');
+  assert.equal(direct.redirected, false);
+  const manual = await a.fetch('https://app.example.com/old', { redirect: 'manual' });
+  assert.equal(manual.status, 301);
+  assert.equal(manual.redirected, false);
+});
+
+test('a sign-in retry does not get an extra redirect past maxRedirects', async () => {
+  const store = new MemoryStore();
+  const f = fakeFetch((c) => (c.headers['cf-access-token'] ? redirect('/again') : loginRedirect()));
+  const a = createAccess({
+    hosts: ['app.example.com'],
+    store,
+    fetch: f,
+    maxRedirects: 1,
+    now: () => NOW,
+    login: async () => fresh(),
+  });
+  await assert.rejects(a.fetch('https://app.example.com/'), /too many redirects/);
+  // challenge, retry after sign-in, one followed redirect, then the limit
+  assert.equal(f.calls.length, 3);
+});
+
+test('sign-in after a redirect keeps the redirect count and flag', async () => {
+  const f = fakeFetch((c) => {
+    if (c.url.endsWith('/start')) return redirect('/api');
+    return c.headers['cf-access-token'] ? ok('in') : loginRedirect();
+  });
+  const a = createAccess({
+    hosts: ['app.example.com'],
+    store: new MemoryStore(),
+    fetch: f,
+    maxRedirects: 1,
+    now: () => NOW,
+    login: async () => fresh(),
+  });
+  const res = await a.fetch('https://app.example.com/start');
+  assert.equal(await res.text(), 'in');
+  assert.equal(res.redirected, true);
+  assert.equal(f.calls.length, 3);
+});
+
 test('redirect modes and limits', async () => {
   const loop = fakeFetch(() => redirect('/again'));
   const a = createAccess({ hosts: ['app.example.com'], fetch: loop, maxRedirects: 3 });

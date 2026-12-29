@@ -18,6 +18,7 @@ export async function smoke({ AccessError, createAccess, MemoryStore, Token }) {
   });
   const res = await access.fetch('https://app.example.com/hop', { method: 'POST', body: 'x' });
   if ((await res.text()) !== 'ok') throw new Error('bad body');
+  if (res.redirected !== true) throw new Error('redirected not set');
   if (calls[0].secret !== 'secret' || calls[1].secret !== null || calls[1].id !== null) throw new Error('bad headers');
   const err = await createAccess({ hosts: ['app.example.com'], fetch: fake })
     .fetch('https://app.example.com/login')
