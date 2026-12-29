@@ -1,0 +1,75 @@
+{
+  "name": "cf-access-fetch",
+  "version": "0.1.0",
+  "description": "fetch for apps behind Cloudflare Access: service tokens only to hosts you list, no credentials on cross-host redirects, sign-in token reuse, typed errors instead of login pages. Zero dependencies.",
+  "keywords": [
+    "cloudflare",
+    "cloudflare-access",
+    "zero-trust",
+    "cloudflare-tunnel",
+    "service-token",
+    "cf-access",
+    "cf_authorization",
+    "cloudflared",
+    "fetch",
+    "self-hosted"
+  ],
+  "license": "Apache-2.0",
+  "author": "happyx94",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/happyx94/cf-access-fetch.git"
+  },
+  "homepage": "https://github.com/happyx94/cf-access-fetch#readme",
+  "bugs": {
+    "url": "https://github.com/happyx94/cf-access-fetch/issues"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./cloudflared": {
+      "import": {
+        "types": "./dist/esm/cloudflared.d.ts",
+        "default": "./dist/esm/cloudflared.js"
+      },
+      "require": {
+        "types": "./dist/cjs/cloudflared.d.ts",
+        "default": "./dist/cjs/cloudflared.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "cloudflared": ["./dist/cjs/cloudflared.d.ts"]
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3"
+  }
+}
