@@ -43,6 +43,19 @@ try {
 
 Different hosts can get different tokens with `serviceTokens: [{ host, token }]` (first match wins), or you can look them up per host with `serviceTokenFor(host)`. On Workers, pass the token from `env` instead of `serviceTokenFromEnv()`.
 
+### One header instead of two
+
+An Access application can be set to read the service token from a single header (`read_service_tokens_from_header`, set through the API or the `cf` CLI, for example to `Authorization`). Give the token the same header name:
+
+```ts
+const access = createAccess({
+  hosts: ['notes.example.com'],
+  serviceToken: { clientId, clientSecret, headerName: 'Authorization' },
+});
+```
+
+Requests then carry `Authorization: {"cf-access-client-id":"...","cf-access-client-secret":"..."}` instead of the two `CF-Access-Client-*` headers. If a request already has that header, it is left alone and no service token is sent. On a redirect to another host, any header holding such a value is dropped, even one you set yourself. Names that fetch won't send or that Cloudflare sets itself (`proxy-*`, `sec-*`, `cf-*`, `Cookie`, `Host` and a few others) are refused. `serviceTokenHeaderValue(token)` returns the value on its own, for a tool that asks for one header name and value. `redactHeaders` masks that value under any header name.
+
 ## Other clients
 
 Anything that takes a custom `fetch` works. To wrap a fetch you already have, such as one with a proxy agent or retries, use `access.wrap(yourFetch)`, or pass it as the `fetch` option.
@@ -105,7 +118,7 @@ Sign-in tokens live in a `MemoryStore` by default. Pass `store` with `get`, `set
 
 ## Redirects
 
-Redirects are followed inside the wrapper, one hop at a time, so credentials are added only on hops to listed hosts. The result looks like `fetch` with two small differences: `res.redirected` is always `false`, and `res.url` is the last URL requested. `redirect: 'manual'` and `redirect: 'error'` behave as usual, except that an Access login redirect from a listed host still rejects with `AccessError` instead of returning the 302. A redirect from `https` to `http` is followed but gets no credentials, even with `allowInsecureHttp`.
+Redirects are followed inside the wrapper, one hop at a time, so credentials are added only on hops to listed hosts. The result looks like `fetch`: `res.redirected` is `true` when a redirect was followed. One small difference: `res.url` is the last URL requested. `redirect: 'manual'` and `redirect: 'error'` behave as usual, except that an Access login redirect from a listed host still rejects with `AccessError` instead of returning the 302. A redirect from `https` to `http` is followed but gets no credentials, even with `allowInsecureHttp`.
 
 Runtime options you pass, like undici's `dispatcher` or the Workers `cf` object, are passed on to the fetch underneath.
 

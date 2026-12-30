@@ -1,7 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
-import { AccessError, createAccess, isAccessError, MemoryStore, Token } from 'cf-access-fetch';
+import {
+  AccessError,
+  createAccess,
+  describeServiceToken,
+  isAccessError,
+  MemoryStore,
+  redactHeaders,
+  serviceTokenHeaderValue,
+  Token,
+  validateServiceToken,
+} from 'cf-access-fetch';
 import {
   access401,
   access403Html,
@@ -947,4 +957,135 @@ test('a request after every waiter aborted starts a new sign-in', async () => {
   assert.equal(res.status, 200);
   assert.equal(runs, 2);
   settle();
+});
+
+test('service token in a single header', async () => {
+  const f = fakeFetch((c) =>
+    c.url.startsWith('https://app.example.com/') ? redirect('https://files.example.net/blob') : ok('blob'),
+  );
+  const tok = { ...ST, headerName: 'X-Service-Auth' };
+  const a = createAccess({ hosts: ['app.example.com'], serviceToken: tok, fetch: f });
+  await a.fetch('https://app.example.com/download');
+  const first = f.calls[0].headers;
+  assert.deepEqual(JSON.parse(first['x-service-auth']), {
+    'cf-access-client-id': ST.clientId,
+    'cf-access-client-secret': ST.clientSecret,
+  });
+  assert.equal(first['cf-access-client-id'], undefined);
+  assert.equal(first['cf-access-client-secret'], undefined);
+  assert.equal(f.calls[1].headers['x-service-auth'], undefined);
+  assert.equal(serviceTokenHeaderValue(ST), first['x-service-auth']);
+  assert.match(describeServiceToken(tok), /headerName: X-Service-Auth/);
+  assert.doesNotMatch(describeServiceToken(tok), /topsecret/);
+  assert.equal(redactHeaders({ 'x-service-auth': first['x-service-auth'] })['x-service-auth'], 'REDACTED');
+
+  const h = await a.headers('https://app.example.com/');
+  assert.equal(h.get('x-service-auth'), first['x-service-auth']);
+  assert.equal(h.get('cf-access-client-id'), null);
+  assert.equal((await a.headers('https://app.example.com/', { includeServiceToken: false })).get('x-service-auth'), null);
+});
+
+test('single header: Authorization, caller header wins, rejection', async () => {
+  const f = fakeFetch(() => ok());
+  const a = createAccess({
+    serviceTokens: [{ host: 'app.example.com', token: { ...ST, headerName: 'Authorization' } }],
+    fetch: f,
+  });
+  await a.fetch('https://app.example.com/');
+  assert.equal(JSON.parse(f.calls[0].headers['authorization'])['cf-access-client-id'], ST.clientId);
+  await a.fetch('https://app.example.com/', { headers: { authorization: 'Bearer mine' } });
+  assert.equal(f.calls[1].headers['authorization'], 'Bearer mine');
+
+  const g = fakeFetch(() => loginRedirect());
+  const b = createAccess({ hosts: ['app.example.com'], serviceToken: { ...ST, headerName: 'Authorization' }, fetch: g });
+  const err = await b.fetch('https://app.example.com/').catch((e) => e);
+  assert.equal(err.challenge.reason, 'service_token_rejected');
+  assert.doesNotMatch(err.message, /topsecret/);
+});
+
+test('single header name validation', () => {
+  for (const header of ['', 'bad header', 'X:Y', 'Cookie', 'cf-access-token', 'CF-Access-Client-Secret', 'Host']) {
+    assert.throws(() => validateServiceToken({ ...ST, headerName: header }), /header/, header);
+  }
+  assert.throws(() => validateServiceToken({ ...ST, headerName: 5 }), /valid header name/);
+  validateServiceToken({ ...ST, headerName: 'Authorization' });
+  assert.throws(
+    () => createAccess({ hosts: ['a.example.com'], serviceToken: { ...ST, headerName: 'Cookie' } }),
+    /Cookie header/,
+  );
+  const bad = createAccess({ hosts: ['a.example.com'], serviceTokenFor: () => ({ ...ST, headerName: 'x y' }), fetch: fakeFetch(() => ok()) });
+  return assert.rejects(bad.fetch('https://a.example.com/'), /valid header name/);
+});
+
+test('single header: redirects, retry, caller values and redaction', async () => {
+  const value = serviceTokenHeaderValue(ST);
+  // A caller-set single-header token is dropped on a cross-host redirect.
+  const f = fakeFetch((c, i) => (i === 0 ? redirect('https://elsewhere.example.org/') : ok()));
+  const a = createAccess({ hosts: ['app.example.com'], fetch: f });
+  await a.fetch('https://app.example.com/', { headers: { 'x-service-auth': value, 'x-trace': 't' } });
+  assert.equal(f.calls[0].headers['x-service-auth'], value);
+  assert.equal(f.calls[1].headers['x-service-auth'], undefined);
+  assert.equal(f.calls[1].headers['x-trace'], 't');
+
+  // Same-host redirect sends it again; a second listed host gets only its own token.
+  const other = { clientId: 'other.access', clientSecret: 'othersecret' };
+  const g = fakeFetch((c, i) =>
+    i === 0 ? redirect('/next') : i === 1 ? redirect('https://b.example.com/') : ok(),
+  );
+  const b = createAccess({
+    serviceTokens: [
+      { host: 'a.example.com', token: { ...ST, headerName: 'X-Service-Auth' } },
+      { host: 'b.example.com', token: other },
+    ],
+    fetch: g,
+  });
+  await b.fetch('https://a.example.com/start');
+  assert.equal(g.calls[1].headers['x-service-auth'], value);
+  assert.equal(g.calls[2].headers['x-service-auth'], undefined);
+  assert.equal(g.calls[2].headers['cf-access-client-id'], 'other.access');
+
+  // A caller-set pair wins over a single-header token.
+  const h = fakeFetch(() => ok());
+  const c = createAccess({ hosts: ['app.example.com'], serviceToken: { ...ST, headerName: 'X-Service-Auth' }, fetch: h });
+  await c.fetch('https://app.example.com/', {
+    headers: { 'CF-Access-Client-Id': 'mine.access', 'CF-Access-Client-Secret': 'minesecret' },
+  });
+  assert.equal(h.calls[0].headers['x-service-auth'], undefined);
+
+  // A caller-set single-header token that Access refuses is reported as rejected, not a login.
+  let ran = false;
+  const r = fakeFetch(() => loginRedirect());
+  const d = createAccess({
+    hosts: ['app.example.com'],
+    serviceToken: { ...ST, headerName: 'Authorization' },
+    fetch: r,
+    login: async () => {
+      ran = true;
+    },
+  });
+  const err = await d.fetch('https://app.example.com/', { headers: { authorization: value } }).catch((e) => e);
+  assert.equal(err.challenge.reason, 'service_token_rejected');
+  assert.equal(ran, false);
+
+  assert.equal(redactHeaders({ 'x-a': '{"CF-Access-Client-Secret":"x"}' })['x-a'], 'REDACTED');
+  for (const name of ['Proxy-Authorization', 'proxy-foo', 'Sec-Fetch-Mode', 'CF-Connecting-IP', 'Origin', 'TE']) {
+    assert.throws(() => validateServiceToken({ ...ST, headerName: name }), /header/, name);
+  }
+});
+
+test('a refused single-header token does not start a sign-in', async () => {
+  const fresh2 = jwt({ exp: sec(NOW) + 3600 });
+  const f = fakeFetch((c, i) => (i === 0 ? access401() : ok()));
+  const a = createAccess({
+    hosts: ['app.example.com'],
+    serviceTokenFor: () => ({ ...ST, headerName: 'X-Service-Auth' }),
+    fetch: f,
+    now: () => NOW,
+    login: async () => fresh2,
+  });
+  const err = await a.fetch('https://app.example.com/').catch((e) => e);
+  // A service token was sent, so Access refusing it does not start a sign-in.
+  assert.equal(err.challenge.reason, 'service_token_rejected');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].headers['x-service-auth'], serviceTokenHeaderValue(ST));
 });

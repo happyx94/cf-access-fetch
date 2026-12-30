@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+- A service token can go in one header instead of two: set `headerName` on the token (for example
+  `'Authorization'`) to match an Access application's `read_service_tokens_from_header`. The value
+  is the JSON Access expects. A request that already has that header keeps it and gets no service
+  token. `headers()` returns it too.
+- On a redirect to another host, any header whose value holds a single-header service token is
+  dropped, including one the caller set by hand.
+- `serviceTokenHeaderValue(token)` returns that value on its own.
+- `redactHeaders` masks a single-header service token under any header name, and
+  `describeServiceToken` shows the header name.
+- README: `res.redirected` is `true` after a followed redirect (changed in 0.1.1, the README still
+  said `false`).
+
 ## 0.1.1
 
 - A response reached through one or more redirects now has `redirected` set to `true`, like fetch.

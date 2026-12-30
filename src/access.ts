@@ -10,8 +10,14 @@ import {
   type Reason,
 } from './challenge.js';
 import { HostMatcher, normalizeHost } from './hosts.js';
-import { HEADER_CLIENT_ID, HEADER_CLIENT_SECRET, HEADER_TOKEN, isSensitiveHeader } from './redact.js';
-import { MemoryStore, validateServiceToken, type ServiceToken, type TokenStore } from './store.js';
+import { carriesServiceToken, HEADER_CLIENT_ID, HEADER_CLIENT_SECRET, HEADER_TOKEN, isSensitiveHeader } from './redact.js';
+import {
+  MemoryStore,
+  serviceTokenHeaderValue,
+  validateServiceToken,
+  type ServiceToken,
+  type TokenStore,
+} from './store.js';
 import { COOKIE_NAME, DEFAULT_EXPIRY_SKEW_MS, jwtLike, Token, tokenFromCookieHeader } from './token.js';
 
 /** A fetch-compatible function. */
@@ -93,6 +99,8 @@ interface Prepared {
   headers: Headers;
   host: string;
   sentService: boolean;
+  /** The single header the service token went in, when it used one. */
+  serviceHeader?: string;
   sentToken: Token | undefined;
   droppedExpired: boolean;
 }
@@ -220,7 +228,9 @@ export class Access {
     const out = new Headers();
     if (!this.applies(u)) return out;
     const p = await this.#prepare(new URL(String(u)), new Headers(), false, options.includeServiceToken !== false);
-    for (const k of [HEADER_CLIENT_ID, HEADER_CLIENT_SECRET, HEADER_TOKEN, 'cookie']) {
+    const keys = [HEADER_CLIENT_ID, HEADER_CLIENT_SECRET, HEADER_TOKEN, 'cookie'];
+    if (p.serviceHeader) keys.push(p.serviceHeader);
+    for (const k of keys) {
       const v = p.headers.get(k);
       if (v !== null) out.set(k, v);
     }
@@ -375,9 +385,18 @@ export class Access {
       const tok = this.#serviceTokens(p.host);
       if (tok) {
         validateServiceToken(tok);
-        headers.set(HEADER_CLIENT_ID, tok.clientId);
-        headers.set(HEADER_CLIENT_SECRET, tok.clientSecret);
-        p.sentService = true;
+        if (tok.headerName === undefined) {
+          headers.set(HEADER_CLIENT_ID, tok.clientId);
+          headers.set(HEADER_CLIENT_SECRET, tok.clientSecret);
+          p.sentService = true;
+        } else if (!headers.has(tok.headerName)) {
+          headers.set(tok.headerName, serviceTokenHeaderValue(tok));
+          p.sentService = true;
+          p.serviceHeader = tok.headerName;
+        } else if (carriesServiceToken(headers.get(tok.headerName)!)) {
+          // The caller sent their own single-header service token.
+          p.sentService = true;
+        }
       }
     }
     const t = await this.#store.get(p.host);
@@ -557,8 +576,8 @@ function nextHop(h: Hop, status: number, next: URL): Hop {
     // credential header, including ones the caller set by hand. A Host
     // override is dropped too, as undici does.
     const drop: string[] = [];
-    headers.forEach((_, k) => {
-      if (isSensitiveHeader(k) || k.startsWith('cf-access-') || k === 'host') drop.push(k);
+    headers.forEach((v, k) => {
+      if (isSensitiveHeader(k) || k.startsWith('cf-access-') || k === 'host' || carriesServiceToken(v)) drop.push(k);
     });
     for (const k of drop) headers.delete(k);
   }

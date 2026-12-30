@@ -29,6 +29,7 @@ export {
   ENV_CLIENT_SECRET,
   MemoryStore,
   serviceTokenFromEnv,
+  serviceTokenHeaderValue,
   validateServiceToken,
 } from './store.js';
 export type { ServiceToken, TokenStore } from './store.js';

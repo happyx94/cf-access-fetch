@@ -31,11 +31,15 @@ export function isSensitiveHeader(name: string): boolean {
   return SENSITIVE_HEADERS.some((s) => s.toLowerCase() === n);
 }
 
-/** Returns a plain object copy of headers with sensitive values replaced by MASK, for logging. */
+/**
+ * Returns a plain object copy of headers with sensitive values replaced by
+ * MASK, for logging. A value that carries a service token in single-header
+ * form is masked under any header name.
+ */
 export function redactHeaders(headers: ConstructorParameters<typeof Headers>[0]): Record<string, string> {
   const out: Record<string, string> = {};
   new Headers(headers).forEach((v, k) => {
-    out[k] = isSensitiveHeader(k) ? MASK : v;
+    out[k] = isSensitiveHeader(k) || carriesServiceToken(v) ? MASK : v;
   });
   return out;
 }
@@ -67,4 +71,9 @@ export function redactUrl(u: string | URL): string {
     url.search = '?' + parts.join('&');
   }
   return url.toString();
+}
+
+/** Reports whether a header value holds a service token in single-header form. */
+export function carriesServiceToken(value: string): boolean {
+  return /cf-access-client-secret/i.test(value);
 }
