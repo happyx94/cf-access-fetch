@@ -82,7 +82,7 @@ const access = createAccess({
 });
 ```
 
-The first request that hits a login redirect (or an Access 401) runs `cloudflared access token`, or `cloudflared access login` if there is no saved token, then retries once. Requests to the same host that hit the challenge while a sign-in runs wait for it and share its result, even if it fails. A request's `signal` stops that request from waiting; the sign-in itself is stopped only when every waiting request has been aborted. Sign-ins are shared within one `Access`, so create one and reuse it.
+The first request that hits a login redirect (or an Access 401) runs `cloudflared access token`, or `cloudflared access login` if there is no saved token, then retries once. If Access refuses a saved token (revoked, or the session was cut short), that request fails with `AccessError` and the next sign-in runs `cloudflared access login`, which checks the token with Access and opens the browser only if it no longer works. Use one `cloudflared()` per `Access`. Requests to the same host that hit the challenge while a sign-in runs wait for it and share its result, even if it fails. A request's `signal` stops that request from waiting; the sign-in itself is stopped only when every waiting request has been aborted. Sign-ins are shared within one `Access`, so create one and reuse it.
 
 Plain bodies (string, bytes, `Blob`, `FormData`, `URLSearchParams`) are read once and sent again on the retry and on a 307 or 308. A `ReadableStream` body, or the body of a `Request` you pass in, can only be sent once: such a request is not retried after a sign-in (you get the `AccessError`), and a 307 or 308 rejects with a `TypeError`.
 

@@ -57,19 +57,33 @@ export async function cloudflaredLogin(
 /**
  * A login function for createAccess. It reuses a token cloudflared already
  * has, or runs `cloudflared access login` and then reads the new token.
+ *
+ * A saved token is handed out once per application. If Access refuses it
+ * anyway (revoked, or the session was cut short), that request fails, and on
+ * the next sign-in `cloudflared access login` runs: it checks the token with
+ * Access, drops it if refused and opens the browser, or just returns if it
+ * still works. The record is kept per call to cloudflared(), so use one per
+ * Access.
  */
 export function cloudflared(options: CloudflaredOptions = {}): LoginFunction {
+  // The last token handed out per application.
+  const handedOut = new Map<string, string>();
   return async (challenge, { signal }) => {
     const scheme = challenge.url.protocol === 'http:' || challenge.url.protocol === 'ws:' ? 'http:' : 'https:';
     const app = `${scheme}//${challenge.url.host}`;
     try {
       const t = await cloudflaredToken(app, options, signal);
-      if (!t.expired(Date.now(), DEFAULT_EXPIRY_SKEW_MS)) return t;
+      if (!t.expired(Date.now(), DEFAULT_EXPIRY_SKEW_MS) && handedOut.get(app) !== t.jwt) {
+        handedOut.set(app, t.jwt);
+        return t;
+      }
     } catch (e) {
       if (!(e instanceof NoCloudflaredTokenError)) throw e;
     }
     await cloudflaredLogin(app, options, signal);
-    return cloudflaredToken(app, options, signal);
+    const t = await cloudflaredToken(app, options, signal);
+    handedOut.set(app, t.jwt);
+    return t;
   };
 }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+- `cloudflared()` no longer gets stuck on a token Access has refused. It used to return the token
+  `cloudflared access token` had saved whenever it wasn't expired, so after a revoked or cut-short
+  session every sign-in handed back the same refused token and the browser never opened until the
+  token's own expiry. A saved token is now reused once per application; if the same one comes back,
+  `cloudflared access login` runs, which checks it with Access and signs in again only if needed.
+
 ## 0.2.0
 
 - A service token can go in one header instead of two: set `headerName` on the token (for example

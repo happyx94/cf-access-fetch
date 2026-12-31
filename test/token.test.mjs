@@ -156,10 +156,52 @@ process.exit(2);`);
     const t = await login(ch, { signal: undefined });
     assert.equal(t.jwt, good);
     assert.equal(readFileSync(join(f.dir, 'calls'), 'utf8'), 'token\nlogin\ntoken\n');
-    // A saved token is reused without running login again.
+    // Called again for the same app means Access refused that token, so
+    // login runs to have cloudflared check it at the edge.
     rmSync(join(f.dir, 'calls'));
     assert.equal((await login(ch, { signal: undefined })).jwt, good);
-    assert.equal(readFileSync(join(f.dir, 'calls'), 'utf8'), 'token\n');
+    assert.equal(readFileSync(join(f.dir, 'calls'), 'utf8'), 'token\nlogin\ntoken\n');
+  } finally {
+    f.done();
+  }
+});
+
+test('cloudflared() login function: a saved token is reused once', { skip: !posix }, async () => {
+  const old = jwt({ exp: sec(Date.now()) + 3600, n: 1 });
+  const fresh = jwt({ exp: sec(Date.now()) + 3600, n: 2 });
+  // Like the real cloudflared: token reads the saved file; login replaces a
+  // token the edge refuses (here: always the old one) and saves a new one.
+  const f = fakeCloudflared(`
+const fs = require('node:fs'); const path = require('node:path');
+const dir = path.dirname(process.argv[1]);
+const saved = path.join(dir, 'saved');
+const a = process.argv.slice(2);
+fs.appendFileSync(path.join(dir, 'calls'), a[1] + ' ' + a[2] + '\\n');
+if (!fs.existsSync(saved)) fs.writeFileSync(saved, ${JSON.stringify(old)});
+if (a[1] === 'login') { if (fs.readFileSync(saved, 'utf8') === ${JSON.stringify(old)}) fs.writeFileSync(saved, ${JSON.stringify(fresh)}); process.exit(0); }
+if (a[1] === 'token') { console.log(fs.readFileSync(saved, 'utf8')); process.exit(0); }
+process.exit(2);`);
+  try {
+    const login = cloudflared({ path: f.bin });
+    const ch = { host: 'app.example.com', url: new URL('https://app.example.com/api'), reason: 'login_required', status: 302 };
+    const other = { host: 'b.example.com', url: new URL('https://b.example.com:8443/'), reason: 'login_required', status: 302 };
+    // First sign-in: the saved token is used as is.
+    assert.equal((await login(ch, { signal: undefined })).jwt, old);
+    // Access refused it: login runs and the new token comes back.
+    assert.equal((await login(ch, { signal: undefined })).jwt, fresh);
+    // Another app keeps its own record.
+    await login(other, { signal: undefined });
+    assert.equal(
+      readFileSync(join(f.dir, 'calls'), 'utf8'),
+      [
+        'token -app=https://app.example.com',
+        'token -app=https://app.example.com',
+        'login https://app.example.com',
+        'token -app=https://app.example.com',
+        'token -app=https://b.example.com:8443',
+        '',
+      ].join('\n'),
+    );
   } finally {
     f.done();
   }
