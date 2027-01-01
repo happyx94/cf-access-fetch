@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -140,67 +140,146 @@ process.stdout.write('no newline at end');`);
   }
 });
 
-test('cloudflared() login function: reuse, then login', { skip: !posix }, async () => {
-  const good = jwt({ exp: sec(Date.now()) + 3600 });
-  const f = fakeCloudflared(`
+// Like the real cloudflared: `access token` prints the saved token, and
+// `access login` keeps a saved token the edge still accepts (the one in
+// VALID) or else signs in and saves NEXT. A saved token is dropped once the
+// current Unix second is past its exp. Every call is logged to `calls`.
+const FAKE_SAVED = `
 const fs = require('node:fs'); const path = require('node:path');
-const flag = path.join(path.dirname(process.argv[1]), 'logged-in');
+const dir = path.dirname(process.argv[1]);
+const saved = path.join(dir, 'saved');
 const a = process.argv.slice(2);
-fs.appendFileSync(path.join(path.dirname(process.argv[1]), 'calls'), a[1] + '\\n');
-if (a[1] === 'login') { fs.writeFileSync(flag, '1'); process.exit(0); }
-if (a[1] === 'token') { if (fs.existsSync(flag)) { console.log(${JSON.stringify(good)}); process.exit(0); } console.error('no token'); process.exit(1); }
-process.exit(2);`);
+const log = (l) => fs.appendFileSync(path.join(dir, 'calls'), l + '\\n');
+log(a[1] + ' ' + a[2]);
+const expOf = (j) => { try { return JSON.parse(Buffer.from(j.split('.')[1], 'base64url')).exp; } catch { return undefined; } };
+if (fs.existsSync(saved)) { const e = expOf(fs.readFileSync(saved, 'utf8')); if (e !== undefined && Math.floor(Date.now() / 1000) > e) fs.rmSync(saved); }
+if (a[1] === 'login') {
+  if (!fs.existsSync(saved) || fs.readFileSync(saved, 'utf8') !== process.env.VALID) { log('browser'); fs.writeFileSync(saved, process.env.NEXT); }
+  process.exit(0);
+}
+if (a[1] === 'token') { if (fs.existsSync(saved)) { console.log(fs.readFileSync(saved, 'utf8')); process.exit(0); } console.error('no token'); process.exit(1); }
+process.exit(2);`;
+
+function withEnv(vars, fn) {
+  const old = {};
+  for (const k of Object.keys(vars)) {
+    old[k] = process.env[k];
+    process.env[k] = vars[k];
+  }
+  return fn().finally(() => {
+    for (const k of Object.keys(vars)) {
+      if (old[k] === undefined) delete process.env[k];
+      else process.env[k] = old[k];
+    }
+  });
+}
+
+const chFor = (u) => ({ host: new URL(u).hostname, url: new URL(u), reason: 'login_required', status: 302 });
+
+test('cloudflared() runs cloudflared access login before reading the token', { skip: !posix }, async () => {
+  const good = jwt({ exp: sec(Date.now()) + 3600 });
+  const f = fakeCloudflared(FAKE_SAVED);
   try {
-    const login = cloudflared({ path: f.bin });
-    const ch = { host: 'app.example.com', url: new URL('https://app.example.com/api'), reason: 'login_required', status: 302 };
-    const t = await login(ch, { signal: undefined });
-    assert.equal(t.jwt, good);
-    assert.equal(readFileSync(join(f.dir, 'calls'), 'utf8'), 'token\nlogin\ntoken\n');
-    // Called again for the same app means Access refused that token, so
-    // login runs to have cloudflared check it at the edge.
-    rmSync(join(f.dir, 'calls'));
-    assert.equal((await login(ch, { signal: undefined })).jwt, good);
-    assert.equal(readFileSync(join(f.dir, 'calls'), 'utf8'), 'token\nlogin\ntoken\n');
+    await withEnv({ VALID: good, NEXT: good }, async () => {
+      const login = cloudflared({ path: f.bin });
+      // No saved token: login signs in, then the token is read.
+      assert.equal((await login(chFor('https://app.example.com/api'), { signal: undefined })).jwt, good);
+      // Saved and still accepted: login runs again (cloudflared checks it with
+      // Access) and no browser opens.
+      assert.equal((await login(chFor('https://app.example.com/api'), { signal: undefined })).jwt, good);
+      await login(chFor('https://b.example.com:8443/'), { signal: undefined });
+    });
+    assert.equal(
+      readFileSync(join(f.dir, 'calls'), 'utf8'),
+      [
+        'login https://app.example.com',
+        'browser',
+        'token -app=https://app.example.com',
+        'login https://app.example.com',
+        'token -app=https://app.example.com',
+        'login https://b.example.com:8443',
+        'token -app=https://b.example.com:8443',
+        '',
+      ].join('\n'),
+    );
   } finally {
     f.done();
   }
 });
 
-test('cloudflared() login function: a saved token is reused once', { skip: !posix }, async () => {
-  const old = jwt({ exp: sec(Date.now()) + 3600, n: 1 });
+test('a new cloudflared() does not hand back a saved token Access refuses', { skip: !posix }, async () => {
+  // A short-lived CLI: every run is a new process, so a new cloudflared().
+  const refused = jwt({ exp: sec(Date.now()) + 3600, n: 1 });
   const fresh = jwt({ exp: sec(Date.now()) + 3600, n: 2 });
-  // Like the real cloudflared: token reads the saved file; login replaces a
-  // token the edge refuses (here: always the old one) and saves a new one.
-  const f = fakeCloudflared(`
-const fs = require('node:fs'); const path = require('node:path');
-const dir = path.dirname(process.argv[1]);
-const saved = path.join(dir, 'saved');
-const a = process.argv.slice(2);
-fs.appendFileSync(path.join(dir, 'calls'), a[1] + ' ' + a[2] + '\\n');
-if (!fs.existsSync(saved)) fs.writeFileSync(saved, ${JSON.stringify(old)});
-if (a[1] === 'login') { if (fs.readFileSync(saved, 'utf8') === ${JSON.stringify(old)}) fs.writeFileSync(saved, ${JSON.stringify(fresh)}); process.exit(0); }
-if (a[1] === 'token') { console.log(fs.readFileSync(saved, 'utf8')); process.exit(0); }
-process.exit(2);`);
+  const f = fakeCloudflared(FAKE_SAVED);
+  writeFileSync(join(f.dir, 'saved'), refused);
   try {
-    const login = cloudflared({ path: f.bin });
-    const ch = { host: 'app.example.com', url: new URL('https://app.example.com/api'), reason: 'login_required', status: 302 };
-    const other = { host: 'b.example.com', url: new URL('https://b.example.com:8443/'), reason: 'login_required', status: 302 };
-    // First sign-in: the saved token is used as is.
-    assert.equal((await login(ch, { signal: undefined })).jwt, old);
-    // Access refused it: login runs and the new token comes back.
-    assert.equal((await login(ch, { signal: undefined })).jwt, fresh);
-    // Another app keeps its own record.
-    await login(other, { signal: undefined });
+    await withEnv({ VALID: fresh, NEXT: fresh }, async () => {
+      const t = await cloudflared({ path: f.bin })(chFor('https://app.example.com/'), { signal: undefined });
+      assert.equal(t.jwt, fresh);
+    });
+    assert.equal(
+      readFileSync(join(f.dir, 'calls'), 'utf8'),
+      ['login https://app.example.com', 'browser', 'token -app=https://app.example.com', ''].join('\n'),
+    );
+  } finally {
+    f.done();
+  }
+});
+
+test('cloudflared() waits out a token about to expire and gets a new one', { skip: !posix }, async () => {
+  // Access still accepts the saved token, but it runs out in about 2s.
+  const near = jwt({ exp: sec(Date.now()) + 3, n: 1 });
+  const fresh = jwt({ exp: sec(Date.now()) + 3600, n: 2 });
+  const f = fakeCloudflared(FAKE_SAVED);
+  writeFileSync(join(f.dir, 'saved'), near);
+  try {
+    const start = Date.now();
+    await withEnv({ VALID: near, NEXT: fresh }, async () => {
+      const t = await cloudflared({ path: f.bin })(chFor('https://app.example.com/'), { signal: undefined });
+      assert.equal(t.jwt, fresh, 'got the token that was about to expire');
+    });
+    assert.ok(Date.now() - start < 10_000);
     assert.equal(
       readFileSync(join(f.dir, 'calls'), 'utf8'),
       [
-        'token -app=https://app.example.com',
-        'token -app=https://app.example.com',
         'login https://app.example.com',
         'token -app=https://app.example.com',
-        'token -app=https://b.example.com:8443',
+        'login https://app.example.com',
+        'browser',
+        'token -app=https://app.example.com',
         '',
       ].join('\n'),
+    );
+  } finally {
+    f.done();
+  }
+});
+
+test('cloudflared() near-expiry wait honors the signal', { skip: !posix }, async () => {
+  const near = jwt({ exp: sec(Date.now()) + 4 });
+  const f = fakeCloudflared(FAKE_SAVED);
+  writeFileSync(join(f.dir, 'saved'), near);
+  try {
+    await withEnv({ VALID: near, NEXT: near }, async () => {
+      // Abort once the token has been read, while the wait is on.
+      const ctl = new AbortController();
+      const calls = join(f.dir, 'calls');
+      const poll = setInterval(() => {
+        if (existsSync(calls) && readFileSync(calls, 'utf8').includes('token -app=')) {
+          clearInterval(poll);
+          setTimeout(() => ctl.abort(new Error('gave up')), 200);
+        }
+      }, 20);
+      const err = await cloudflared({ path: f.bin })(chFor('https://app.example.com/'), { signal: ctl.signal })
+        .catch((e) => e)
+        .finally(() => clearInterval(poll));
+      assert.equal(err?.message, 'gave up');
+    });
+    // The signal ended the wait, not the first login or token run.
+    assert.equal(
+      readFileSync(join(f.dir, 'calls'), 'utf8'),
+      ['login https://app.example.com', 'token -app=https://app.example.com', ''].join('\n'),
     );
   } finally {
     f.done();

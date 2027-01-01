@@ -6,7 +6,7 @@
 
 import type { LoginFunction } from './access.js';
 import { MASK } from './redact.js';
-import { DEFAULT_EXPIRY_SKEW_MS, jwtLike, type Token } from './token.js';
+import { jwtLike, type Token } from './token.js';
 
 export interface CloudflaredOptions {
   /** Path to the cloudflared binary. Defaults to "cloudflared" on PATH. */
@@ -41,7 +41,11 @@ export async function cloudflaredToken(
   return t;
 }
 
-/** Runs `cloudflared access login <url>`, which opens a browser and waits for the sign-in. */
+/**
+ * Runs `cloudflared access login <url>`. If Access no longer accepts the token
+ * cloudflared saved (or there is none), it opens a browser and waits for the
+ * sign-in to finish.
+ */
 export async function cloudflaredLogin(
   appUrl: string,
   options: CloudflaredOptions = {},
@@ -55,36 +59,55 @@ export async function cloudflaredLogin(
 }
 
 /**
- * A login function for createAccess. It reuses a token cloudflared already
- * has, or runs `cloudflared access login` and then reads the new token.
+ * A login function for createAccess. It runs `cloudflared access login`, then
+ * reads the token cloudflared saved.
  *
- * A saved token is handed out once per application. If Access refuses it
- * anyway (revoked, or the session was cut short), that request fails, and on
- * the next sign-in `cloudflared access login` runs: it checks the token with
- * Access, drops it if refused and opens the browser, or just returns if it
- * still works. The record is kept per call to cloudflared(), so use one per
- * Access.
+ * cloudflared's login checks a saved token with Access first: if Access still
+ * accepts it, login returns without opening a browser; if Access refuses it
+ * (revoked, or the session was cut short), cloudflared drops it and starts a
+ * browser sign-in. So a refused token is not handed back again, even in a new
+ * process, at the cost of one check with Access per sign-in.
+ *
+ * cloudflared keeps handing out its saved token until the second after its
+ * exp. If the token it returns expires within five seconds, this waits until
+ * cloudflared counts it as expired and runs the login again, so the retry
+ * doesn't carry a token that runs out on the way. The wait stops when the
+ * signal aborts. These checks use the real clock, not the Access `now`
+ * option, because they have to agree with cloudflared's.
  */
 export function cloudflared(options: CloudflaredOptions = {}): LoginFunction {
-  // The last token handed out per application.
-  const handedOut = new Map<string, string>();
   return async (challenge, { signal }) => {
     const scheme = challenge.url.protocol === 'http:' || challenge.url.protocol === 'ws:' ? 'http:' : 'https:';
     const app = `${scheme}//${challenge.url.host}`;
-    try {
-      const t = await cloudflaredToken(app, options, signal);
-      if (!t.expired(Date.now(), DEFAULT_EXPIRY_SKEW_MS) && handedOut.get(app) !== t.jwt) {
-        handedOut.set(app, t.jwt);
-        return t;
-      }
-    } catch (e) {
-      if (!(e instanceof NoCloudflaredTokenError)) throw e;
-    }
     await cloudflaredLogin(app, options, signal);
     const t = await cloudflaredToken(app, options, signal);
-    handedOut.set(app, t.jwt);
-    return t;
+    const exp = t.expiresAt?.getTime();
+    if (exp === undefined || exp - Date.now() > RENEW_WITHIN_MS) return t;
+    // cloudflared drops a saved token once the current Unix second is past exp.
+    await sleep(Math.floor(exp / 1000) * 1000 + 1000 - Date.now(), signal);
+    // Returned as is: a second short-lived token is not waited out again.
+    await cloudflaredLogin(app, options, signal);
+    return cloudflaredToken(app, options, signal);
   };
+}
+
+// How close to its exp a token from cloudflared can be before cloudflared()
+// waits for it to expire and gets a new one instead.
+const RENEW_WITHIN_MS = 5000;
+
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  signal?.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function checkAppUrl(appUrl: string): void {

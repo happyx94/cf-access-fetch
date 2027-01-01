@@ -87,7 +87,14 @@ export interface AccessOptions {
   allowInsecureHttp?: boolean;
   /** Stops the wrapper from saving CF_Authorization cookies that Access sets in responses. */
   ignoreSetCookie?: boolean;
-  /** Treats tokens as expired this long before exp. Default 30000. */
+  /**
+   * Treats tokens as expired this long before exp. Default 30000. Inside that
+   * window a stored token is not sent on plain requests, but it stays in the
+   * store until two seconds before exp (or expirySkewMs, if smaller). Until
+   * then a request that gets the challenge skips the sign-in and retries with
+   * the stored token, because a login function may have nothing newer:
+   * cloudflared hands out its saved token until it expires.
+   */
   expirySkewMs?: number;
   /** Most redirects followed for one request. Default 20, like fetch. */
   maxRedirects?: number;
@@ -124,6 +131,8 @@ export class Access {
   readonly #insecure: boolean;
   readonly #captureCookie: boolean;
   readonly #skew: number;
+  /** min(#skew, MAX_RETRY_SKEW_MS) */
+  readonly #retrySkew: number;
   readonly #maxRedirects: number;
   readonly #now: () => number;
   readonly #attempts = new Map<string, Attempt>();
@@ -162,6 +171,7 @@ export class Access {
     this.#insecure = o.allowInsecureHttp === true;
     this.#captureCookie = o.ignoreSetCookie !== true;
     this.#skew = skew;
+    this.#retrySkew = Math.min(skew, MAX_RETRY_SKEW_MS);
     this.#maxRedirects = max;
     this.#now = o.now ?? Date.now;
     if (o.serviceTokenFor) {
@@ -219,7 +229,8 @@ export class Access {
   /**
    * The headers a request to u would get, for clients this package can't
    * wrap: a WebSocket, an EventSource polyfill, a media player. Empty when u
-   * isn't covered by applies. An expired stored token is dropped and left out.
+   * isn't covered by applies. A stored token inside expirySkewMs is left out,
+   * and one within two seconds of exp is also dropped.
    *
    * Once handed out, these headers are yours to protect. A client that copies
    * headers onto redirects can send them to another host.
@@ -227,7 +238,7 @@ export class Access {
   async headers(u: string | URL, options: { includeServiceToken?: boolean } = {}): Promise<Headers> {
     const out = new Headers();
     if (!this.applies(u)) return out;
-    const p = await this.#prepare(new URL(String(u)), new Headers(), false, options.includeServiceToken !== false);
+    const p = await this.#prepare(new URL(String(u)), new Headers(), false, options.includeServiceToken !== false, undefined);
     const keys = [HEADER_CLIENT_ID, HEADER_CLIENT_SECRET, HEADER_TOKEN, 'cookie'];
     if (p.serviceHeader) keys.push(p.serviceHeader);
     for (const k of keys) {
@@ -276,21 +287,24 @@ export class Access {
     const mode = req.redirect;
     let first = true;
     let loggedIn = false;
+    // The token the sign-in returned, sent on the retry and on later hops to
+    // the same host instead of reading the store again.
+    let signedIn: SignedIn | undefined;
     for (let hops = 0; ; hops++) {
-      const result = await this.#send(state, take(), extra, doFetch, req.signal, first ? false : loggedIn);
+      const result = await this.#send(state, take(), extra, doFetch, req.signal, first ? false : loggedIn, signedIn);
       first = false;
       if (result.error) {
         const err = result.error;
         if (loggedIn || !this.#login || !loginFixable(err.challenge)) throw err;
         if (state.withBody && !replayable) throw err;
         try {
-          await this.#runLogin(err.challenge, req.signal);
+          signedIn = { host: err.challenge.host, token: await this.#runLogin(err.challenge, req.signal) };
         } catch (loginErr) {
           if (req.signal?.aborted) throw loginErr;
           throw new AccessError(err.challenge, loginErr);
         }
         loggedIn = true;
-        const again = await this.#send(state, take(), extra, doFetch, req.signal, true);
+        const again = await this.#send(state, take(), extra, doFetch, req.signal, true, signedIn);
         if (again.error) throw again.error;
         result.response = again.response;
       }
@@ -333,6 +347,7 @@ export class Access {
     doFetch: FetchLike,
     signal: AbortSignal | undefined,
     force: boolean,
+    signedIn: SignedIn | undefined,
   ): Promise<{ response?: Response; error?: AccessError }> {
     // After an https hop redirected to http, nothing is added even with
     // allowInsecureHttp: the caller asked for https.
@@ -340,7 +355,7 @@ export class Access {
     let p: Prepared | undefined;
     let headers = hop.headers;
     if (protectedHop) {
-      p = await this.#prepare(hop.url, hop.headers, force, true);
+      p = await this.#prepare(hop.url, hop.headers, force, true, signedIn);
       headers = p.headers;
     }
     const init: RequestInit & { duplex?: 'half' } = {
@@ -364,7 +379,16 @@ export class Access {
     return { response: res };
   }
 
-  async #prepare(url: URL, base: Headers, force: boolean, includeService: boolean): Promise<Prepared> {
+  // signedIn is set after a sign-in: its token is sent to that host instead of
+  // the stored one (another request may have removed that meanwhile), even
+  // inside expirySkewMs.
+  async #prepare(
+    url: URL,
+    base: Headers,
+    force: boolean,
+    includeService: boolean,
+    signedIn: SignedIn | undefined,
+  ): Promise<Prepared> {
     const headers = new Headers(base);
     const p: Prepared = {
       headers,
@@ -399,10 +423,15 @@ export class Access {
         }
       }
     }
-    const t = await this.#store.get(p.host);
+    const retryTok = signedIn && signedIn.host === p.host ? signedIn.token : undefined;
+    const t = retryTok ?? (await this.#store.get(p.host));
     if (t) {
-      if (t.expired(this.#now(), this.#skew)) {
+      if (t.expired(this.#now(), this.#retrySkew)) {
         await this.#deleteIfSame(p.host, t);
+        p.droppedExpired = true;
+      } else if (!retryTok && t.expired(this.#now(), this.#skew)) {
+        // Inside expirySkewMs: not sent, but kept for the sign-in and the
+        // retry (see AccessOptions.expirySkewMs).
         p.droppedExpired = true;
       } else if (this.#attachToken(headers, t, force)) {
         p.sentToken = t;
@@ -482,11 +511,13 @@ export class Access {
     }
   }
 
-  async #runLogin(c: Challenge, signal: AbortSignal | undefined): Promise<void> {
+  // Returns the token for the retry: the one found or stored, or the store's
+  // token if the login function saved its own.
+  async #runLogin(c: Challenge, signal: AbortSignal | undefined): Promise<Token | undefined> {
     let a = this.#attempts.get(c.host);
     if (!a || a.ctl.signal.aborted) {
       const ctl = new AbortController();
-      const attempt: Attempt = { ctl, live: 0, done: Promise.resolve() };
+      const attempt: Attempt = { ctl, live: 0, done: Promise.resolve(undefined) };
       attempt.done = this.#signIn(c, ctl.signal).finally(() => {
         if (this.#attempts.get(c.host) === attempt) this.#attempts.delete(c.host);
       });
@@ -497,15 +528,19 @@ export class Access {
     return join(a, signal);
   }
 
-  async #signIn(c: Challenge, signal: AbortSignal): Promise<void> {
+  async #signIn(c: Challenge, signal: AbortSignal): Promise<Token | undefined> {
+    // #retrySkew, not #skew: a token inside expirySkewMs is still the one a
+    // sign-in would hand back (see AccessOptions.expirySkewMs).
     const cur = await this.#store.get(c.host);
-    if (cur && !cur.expired(this.#now(), this.#skew)) return;
+    if (cur && !cur.expired(this.#now(), this.#retrySkew)) return cur;
     const got = await this.#login!(c, { signal });
     if (got !== undefined && got !== null) {
       const t = typeof got === 'string' ? new Token(got) : got;
       if (!(t instanceof Token)) throw new TypeError('cf-access-fetch: login must return a Token, a JWT string or nothing');
       await this.#store.set(c.host, t);
+      return t;
     }
+    return (await this.#store.get(c.host)) ?? undefined;
   }
 }
 
@@ -513,12 +548,21 @@ interface Attempt {
   ctl: AbortController;
   /** Waiters that have not been aborted. */
   live: number;
-  done: Promise<void>;
+  done: Promise<Token | undefined>;
 }
+
+interface SignedIn {
+  host: string;
+  token: Token | undefined;
+}
+
+// Caps the skew that decides when a stored token leaves the store, when a
+// sign-in stops reusing it, and whether the retry sends it.
+const MAX_RETRY_SKEW_MS = 2000;
 
 // Waits for a shared sign-in. The sign-in's own signal aborts once every
 // waiter has been aborted.
-function join(a: Attempt, signal: AbortSignal | undefined): Promise<void> {
+function join(a: Attempt, signal: AbortSignal | undefined): Promise<Token | undefined> {
   a.live++;
   if (!signal) return a.done;
   const leave = () => {
@@ -529,16 +573,16 @@ function join(a: Attempt, signal: AbortSignal | undefined): Promise<void> {
     leave();
     return Promise.reject(signal.reason);
   }
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<Token | undefined>((resolve, reject) => {
     const onAbort = () => {
       leave();
       reject(signal.reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
     a.done.then(
-      () => {
+      (t) => {
         signal.removeEventListener('abort', onAbort);
-        resolve();
+        resolve(t);
       },
       (e) => {
         signal.removeEventListener('abort', onAbort);

@@ -308,13 +308,120 @@ test('stored token placement: header and cookie', async () => {
 
 test('expired token is dropped and reported', async () => {
   const store = new MemoryStore();
-  store.set('app.example.com', new Token(jwt({ exp: sec(NOW) + 10 })));
+  store.set('app.example.com', new Token(jwt({ exp: sec(NOW) + 2 })));
   const f = fakeFetch(() => loginRedirect());
   const a = createAccess({ hosts: ['app.example.com'], store, fetch: f, now: () => NOW });
   const err = await a.fetch('https://app.example.com/').catch((e) => e);
   assert.equal(f.calls[0].headers['cf-access-token'], undefined);
   assert.equal(err.challenge.reason, 'token_expired');
   assert.equal(store.get('app.example.com'), undefined);
+});
+
+test('a token inside the expiry skew is left off but kept', async () => {
+  const store = new MemoryStore();
+  store.set('app.example.com', new Token(jwt({ exp: sec(NOW) + 10 })));
+  const f = fakeFetch(() => loginRedirect());
+  const a = createAccess({ hosts: ['app.example.com'], store, fetch: f, now: () => NOW });
+  const err = await a.fetch('https://app.example.com/').catch((e) => e);
+  assert.equal(f.calls[0].headers['cf-access-token'], undefined);
+  assert.equal(err.challenge.reason, 'token_expired');
+  assert.ok(store.get('app.example.com'));
+  assert.equal((await a.headers('https://app.example.com/')).get('cf-access-token'), null);
+  assert.ok(store.get('app.example.com'));
+});
+
+test('the retry after a sign-in sends a token inside the expiry skew', async () => {
+  // cloudflared hands out its saved token until exp, so a sign-in can return
+  // one with less than expirySkewMs left.
+  const t = jwt({ exp: sec(NOW) + 10 });
+  const f = fakeFetch((c) => (c.headers['cf-access-token'] === t ? ok('in') : loginRedirect()));
+  let runs = 0;
+  const a = createAccess({
+    hosts: ['app.example.com'],
+    fetch: f,
+    now: () => NOW,
+    login: async () => {
+      runs++;
+      return t;
+    },
+  });
+  const res = await a.fetch('https://app.example.com/api');
+  assert.equal(await res.text(), 'in');
+  assert.equal(runs, 1);
+  assert.equal(f.calls.length, 2);
+  // The next request skips the sign-in and retries with the stored token.
+  const again = await a.fetch('https://app.example.com/api');
+  assert.equal(await again.text(), 'in');
+  assert.equal(runs, 1);
+  assert.equal(f.calls.length, 4);
+  assert.equal(f.calls[2].headers['cf-access-token'], undefined);
+});
+
+test('concurrent requests share a stored token inside the expiry skew without a sign-in', async () => {
+  const t = jwt({ exp: sec(NOW) + 10 });
+  const store = new MemoryStore();
+  store.set('app.example.com', new Token(t));
+  const f = fakeFetch((c) => (c.headers['cf-access-token'] === t ? ok() : loginRedirect()));
+  let runs = 0;
+  const a = createAccess({
+    hosts: ['app.example.com'],
+    store,
+    fetch: f,
+    now: () => NOW,
+    login: async () => {
+      runs++;
+      return fresh();
+    },
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, () => a.fetch('https://app.example.com/')));
+  assert.ok(all.every((r) => r.status === 200));
+  assert.equal(runs, 0);
+});
+
+test('the retry uses the token the sign-in returned, not the store', async () => {
+  const t = fresh();
+  // A store that another request keeps emptying.
+  const store = { get: () => undefined, set: () => {}, delete: () => {} };
+  const f = fakeFetch((c) => (c.headers['cf-access-token'] === t ? ok('in') : loginRedirect()));
+  const a = createAccess({ hosts: ['app.example.com'], store, fetch: f, now: () => NOW, login: async () => t });
+  const res = await a.fetch('https://app.example.com/');
+  assert.equal(await res.text(), 'in');
+  assert.equal(f.calls.length, 2);
+});
+
+test('a same-host redirect after a sign-in keeps a token inside the expiry skew', async () => {
+  const t = jwt({ exp: sec(NOW) + 10 });
+  const f = fakeFetch((c) => {
+    if (c.headers['cf-access-token'] !== t) return loginRedirect();
+    return c.url.endsWith('/start') ? redirect('/api') : ok('in');
+  });
+  const a = createAccess({ hosts: ['app.example.com'], fetch: f, now: () => NOW, login: async () => t });
+  const res = await a.fetch('https://app.example.com/start');
+  assert.equal(await res.text(), 'in');
+  assert.equal(f.calls.length, 3);
+});
+
+test('a stored token two seconds from exp leads to a new sign-in', async () => {
+  const old = jwt({ exp: sec(NOW) + 1, n: 1 });
+  const t = fresh();
+  const store = new MemoryStore();
+  store.set('app.example.com', new Token(old));
+  const f = fakeFetch((c) => (c.headers['cf-access-token'] === t ? ok('in') : loginRedirect()));
+  let runs = 0;
+  const a = createAccess({
+    hosts: ['app.example.com'],
+    store,
+    fetch: f,
+    now: () => NOW,
+    login: async () => {
+      runs++;
+      return t;
+    },
+  });
+  const res = await a.fetch('https://app.example.com/');
+  assert.equal(await res.text(), 'in');
+  assert.equal(runs, 1);
+  assert.equal(store.get('app.example.com').jwt, t);
 });
 
 test('rejected stored token is forgotten, denied keeps it', async () => {

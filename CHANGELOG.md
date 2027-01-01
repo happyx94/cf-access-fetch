@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.2
+
+- `cloudflared()` now always runs `cloudflared access login` first, then reads the token, like
+  go-cf-access v0.2.1. 0.2.1 kept its record of handed-out tokens in memory, so a short-lived CLI
+  (one request per process) still got the saved token Access had refused on every run. cloudflared's
+  login checks the saved token with Access and opens the browser only if it no longer works, so this
+  costs one check with Access per sign-in.
+- Requests no longer fail in the last 30 seconds of a token from `cloudflared`. A token counts as
+  expired `expirySkewMs` (30s by default) before its exp, but cloudflared keeps handing out the same
+  token until exp, so the retry after a sign-in dropped the token it had just been given. Now a token
+  inside `expirySkewMs` is still left off plain requests, but it stays in the store until two seconds
+  before exp (or `expirySkewMs`, if smaller). A request in that window gets the challenge, skips the
+  sign-in because the stored token is still good, and retries with it. The retry uses the token the
+  sign-in returned even if another request removed it from the store meanwhile.
+- `cloudflared()` waits out a token with five seconds or less left, then runs `cloudflared access
+  login` again for a new one. The wait stops when the request's signal aborts.
+
 ## 0.2.1
 
 - `cloudflared()` no longer gets stuck on a token Access has refused. It used to return the token
